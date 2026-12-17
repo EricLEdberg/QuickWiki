@@ -17,17 +17,19 @@ if (isset($_REQUEST["EditorSubmitForm"])){
 		echo "ERROR:  Updating Editor contents failed, Get Help if this occurs again.";
 		exit;
 	}
-
+	
 	echo <<<EOWHERE
 	<script>
-	window.onunload = refreshParent;
-	function refreshParent() {
-		window.opener.location.reload();
-	}
-	window.close();
+		function refreshParent() {
+			if (window.opener && !window.opener.closed) {
+				window.opener.location.reload();
+			}
+			window.close();
+		}
+		refreshParent();
 	</script>
 	EOWHERE;
-
+	
 	exit;
 }
 
