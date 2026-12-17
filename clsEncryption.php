@@ -1,288 +1,293 @@
 <?php
-/* -------------------------------------------------------------
- * Supports SYMETRIC encryption where keys remain static and are known/managed by the application
- * 
- * Encryption keys must be stored base64_encode()
- * 8, 16, 32 & 64 byte example keys are auto-generated on class instanciation.  $this->dump($config), to view them
+/**
+ * clsEncryption
  *
- * A clear and concise class example, similar to what's implemented here
- * - https://medium.com/@einnar82/aes-256-cbc-encryption-and-decryption-in-php-0449d41fa1e3
+ * Small-payload symmetric encryption using authenticated AES-256-GCM.
  *
- * This class is not intended for encrypting large file/data sizes.  It is suitable for encryption smaller amounts of data e.g.:  program options
- * 
- * You can encrypt/decrypt using 1 key or 2 keys.  
- * -  1-key encryption simply encrypts the data using KEY1
- * -  2-key encryption then calculates and prepends the HMAC_HASH on the originally encrypted data 
- *    During decryption, the will verify that data originally encrypted was not tampered with using the extracted hash
- * 
- * This class, as you may know, expects and assumes that the application has properly secured encryption keys!
- * 
- * Author:   Eric L. Edberg   ele@EdbergNet.com 4/24
+ * Configuration:
+ *   KEY1: Base64-encoded secret containing at least 16 random bytes.
+ *         Use 32 cryptographically random bytes for new deployments.
  *
-*/
+ * Keep KEY1 stable across application instances and protect it outside the
+ * web root and source control. The automatically generated fallback key is
+ * ephemeral and is suitable only for development/testing.
+ *
+ * Ciphertext format:
+ *   CE2. + Base64(nonce || authentication tag || ciphertext)
+ *
+ * This version intentionally supports only the authenticated CE2 format.
+ * Older AES-256-CBC ciphertext is not decrypted by this class.
+ * 
+ * This class was updated around 12/26 using ChatCPT to provide a more secure AES-256-GCM implementation.
+ * It is not compatible with the previous AES-256-CBC implementation.  
+ * See:  phpEncryption_v1.php for a verion that is compatible with the previous AES-256-CBC and this newer implementation.
+ * 
+ * Eric L. Edberg 2026-12-17
+ * 
+ */
 
-// Namespace required by Composer and packagist for:    ericledberg\php-encryption
 namespace clsEncryption;
 
-class clsEncryption {
-	public  $config       = Array();
-	public  $Version      = ".0.4";
-	public  $MyDebug      = false;
-	public  $error        = null;
-    
-	// ----------------------------------------------------------
-	// ----------------------------------------------------------
-	public function __construct($aOptions) {
+class clsEncryption
+{
+    public $config = [];
+    public $Version = '2.0.0';
+    public $error = null;
+
+    private const GCM_PREFIX = 'CE2.';
+    private const GCM_CIPHER = 'aes-256-gcm';
+    private const GCM_NONCE_BYTES = 12;
+    private const GCM_TAG_BYTES = 16;
+    private const HKDF_INFO = 'clsEncryption AES-256-GCM key v2';
+
+    public function __construct(array $aOptions = [])
+    {
+        if (!extension_loaded('openssl')) {
+            throw new \RuntimeException('clsEncryption requires the PHP OpenSSL extension.');
+        }
+        if (!in_array(self::GCM_CIPHER, openssl_get_cipher_methods(), true)) {
+            throw new \RuntimeException('This OpenSSL installation does not support AES-256-GCM.');
+        }
+        if (!function_exists('hash_hkdf')) {
+            throw new \RuntimeException('clsEncryption requires hash_hkdf().');
+        }
+
         $this->config = $aOptions;
 
-        if(!extension_loaded('openssl')) {
-			throw new \Exception('clsEncryption requires PHP openssl extension, Get Help.');
-		}
-
-        // Check versions with Heartbleed vulnerabilities
-        if (OPENSSL_VERSION_NUMBER <= 268443727) {
-            throw new \RuntimeException('OpenSSL version too old <= 268443727');
+        if (!$this->readINI()) {
+            throw new \RuntimeException($this->config['error'] ?? 'Unable to load encryption key.');
         }
 
-        if (!$this->readINI(null)){
-            throw new \Exception('clsEncryption cannot read key file, Get Help.');
+        // Convenient fallback for development only; it changes on each instance.
+        if (!isset($this->config['KEY1'])) {
+            $this->config['KEY1'] = base64_encode(random_bytes(32));
         }
 
-        // Dynamically generate base64-encoded keys at runtime, as examples...
-        // Application would need to store and manage these keys across multiple program instanciations
-        // legacy openssl_random_pseudo_bytes() may not return cryptographically secure key on older servers
-        if (!isset($this->config['KEY8']))  $this->config['KEY8']  = base64_encode(bin2hex(random_bytes(8)));
-        if (!isset($this->config['KEY16'])) $this->config['KEY16'] = base64_encode(bin2hex(random_bytes(16)));
-        // 32 bytes == 256 bit encryption == AES 256-bit Encryption
-        if (!isset($this->config['KEY32'])) $this->config['KEY32'] = base64_encode(bin2hex(random_bytes(32)));
-        if (!isset($this->config['KEY64'])) $this->config['KEY64'] = base64_encode(bin2hex(random_bytes(64)));
-        
-        return true;
-	}
-
-    // ----------------------------------------------------------
-	// ----------------------------------------------------------
-	public function __destruct() {
-        if ($this->MyDebug) {
-            echo "<h4>clsEncryption()</h4>";
-            $this->dump($this->config);
+        if (!$this->setKeys($this->config['KEY1'])) {
+            throw new \InvalidArgumentException($this->config['error'] ?? 'Invalid encryption key.');
         }
-	}
-
-    private function dump($var) {
-        echo "<div class=dbg><pre>";
-        print_r($var);
-        echo "</pre></div>";
     }
 
-    // --------------------------------------------
-    // encryption keys may optionally be stored in a user-secured .env file
-    // --------------------------------------------
-    private function readINI($aOptions) {
-        
-        // .env keyfile does not exist.  Assume application will initialize keys using $this->setKeys()
-        if (!isset($this->config['ENVKEYFILE'])) return true;
-        
-        if (!file_exists($this->config['ENVKEYFILE'])) {
-            $this->config['error'] = "ERROR: ENVKEYFILE does not exist, Get Help";
-            return false;
+    /**
+     * Load KEY1 from an INI-style key file.
+     */
+    private function readINI(): bool
+    {
+        if (empty($this->config['ENVKEYFILE'])) {
+            return true;
         }
-        
-        $this->config['ENV'] = parse_ini_file($this->config['ENVKEYFILE']);
-        if (!$this->config['ENV']) {
-            $this->config['error'] = "ERROR:  ENVKEYFILE keyfile may be incorrectly formatted, Get Help";
+
+        $path = $this->config['ENVKEYFILE'];
+        if (!is_string($path) || !is_file($path) || !is_readable($path)) {
+            $this->config['error'] = 'ENVKEYFILE does not exist or is not readable.';
             return false;
         }
 
-        // KEY1 is mandatory
-        if (!isset($this->config['ENV']['KEY1'])) {
-            $this->config['error'] = "ERROR:  ENENVKEYFILEV KEY1 was not provided, Get Help";
-            return false;  
+        $env = @parse_ini_file($path, false, INI_SCANNER_RAW);
+        if (!is_array($env) || !isset($env['KEY1'])) {
+            $this->config['error'] = 'ENVKEYFILE is invalid or does not contain KEY1.';
+            return false;
         }
 
-        // KEY2 is optional
-        $xk2 = null;
-        if (isset($this->config['ENV']['KEY2'])) $xk2 = $this->config['ENV']['KEY2'];
-        
-        // Activate keys
-        if (!$this->setKeys($this->config['ENV']['KEY1'], $xk2)) {
-            echo "<h1>ERROR: ENVKEYFILE: " . $this->config['error'] . "</h1>";
-            exit;
-        }
-        
+        $this->config['KEY1'] = $env['KEY1'];
         return true;
     }
 
-    // --------------------------------------------
-    // KEY1 is mandatory, KEY2 is optional
-    // KEY2 must be exactly twice the size of KEY1
-    // --------------------------------------------
-    public function setKeys($xKey1, $xKey2=null) {
-        
-        if ( !isset($xKey1) ) {
-            $this->config['error'] = "ERROR:  encryption KEY1 was not provided";
+    /**
+     * Set the Base64-encoded master key.
+     * At least 16 decoded bytes are required; 32 random bytes are recommended.
+     */
+    public function setKeys($xKey1): bool
+    {
+        if (!is_string($xKey1) || $xKey1 === '') {
+            $this->config['error'] = 'KEY1 must be a non-empty Base64-encoded string.';
             return false;
         }
 
-        $this->config['KEY1']      = $xKey1;
-        $k1len                     = strlen(base64_decode($xKey1));
-        if ($k1len < 8) {
-            $this->config['error'] = "ERROR:  encryption:  KEY1 is not large enough, Get Help";
+        $key = base64_decode($xKey1, true);
+        if ($key === false || strlen($key) < 16) {
+            $this->config['error'] = 'KEY1 must be valid Base64 and decode to at least 16 bytes.';
             return false;
         }
-        if (!is_null($xKey2)) {
-            $this->config['KEY2'] = $xKey2;
-            $k2len                = strlen(base64_decode($xKey2));
-            if ($k2len/$k1len != 2) {
-                $this->config['error'] = "ERROR:  encryption:  KEY2 is not correct length, Get Help";
-                return false;
-            }
-        }
-        
+
+        $this->config['KEY1'] = $xKey1;
+        unset($this->config['KEY2'], $this->config['error']);
+        $this->error = null;
         return true;
     }
-    
-    // ----------------------------------------------------------
-	// see:  https://www.php.net/manual/en/function.openssl-encrypt.php
-    // $this->config['KEY1'] is mandatory
-    // $this->config['KEY2'] is optional
-    // ----------------------------------------------------------
-	function encryptData($data) {
-        if (!isset($data) || trim($data) == '') return false;             // null or empty
-        
-        $first_key            = base64_decode($this->config['KEY1']);
-        $method               = "aes-256-cbc";    
-        $iv_length            = openssl_cipher_iv_length($method);
-        $iv                   = random_bytes($iv_length);
-        // Just thinking about alterations
-        // See:  https://medium.com/@einnar82/aes-256-cbc-encryption-and-decryption-in-php-0449d41fa1e3
-        //$iv_enc               = base64_encode($iv);
-        $first_encrypted      = openssl_encrypt($data,$method,$first_key, OPENSSL_RAW_DATA ,$iv);
-        $output               = base64_encode($iv.$first_encrypted);
-        //$output               = ($iv_hex:$first_encrypted);
 
-        if (isset($this->config['KEY2'])) {
-            $xKEY2                = base64_decode($this->config['KEY2']);
-            $second_encrypted     = hash_hmac('sha3-512', $first_encrypted, $xKEY2, TRUE);
-            $output               = base64_encode($iv.$second_encrypted.$first_encrypted);
+    /**
+     * Derive a 256-bit AES key from KEY1 using HKDF-SHA256.
+     * HKDF does not add entropy; KEY1 must itself be a strong random secret.
+     */
+    private function getGcmKey(): string
+    {
+        $masterKey = base64_decode($this->config['KEY1'], true);
+        if ($masterKey === false || strlen($masterKey) < 16) {
+            throw new \RuntimeException('AES-256-GCM requires KEY1 to contain at least 16 decoded bytes.');
         }
 
-        return $output;        
+        return hash_hkdf('sha256', $masterKey, 32, self::HKDF_INFO);
     }
 
-    // ------------------------------------------------------------------
-	// ------------------------------------------------------------------
-	function decryptData($input) {
-        if (!isset($input) || trim($input) == '') return false;             // null or empty
+    /**
+     * Encrypt a string using AES-256-GCM.
+     *
+     * @return string|false CE2-prefixed, Base64-encoded authenticated ciphertext.
+     */
+    public function encryptData($data)
+    {
+        if (!is_string($data)) {
+            $this->error = 'Data to encrypt must be a string.';
+            return false;
+        }
 
-        $xEncryptedData      = base64_decode($input);
-        $xKEY1               = base64_decode($this->config['KEY1']);
-        $method              = "aes-256-cbc";
-        $iv_length           = openssl_cipher_iv_length($method);            
-        $iv                  = substr($xEncryptedData,0,$iv_length);       
-        
-        if (!isset($this->config['KEY2'])) {
-            $xDataEncrypted = substr($xEncryptedData,$iv_length);
-            return openssl_decrypt($xDataEncrypted,$method,$xKEY1,OPENSSL_RAW_DATA,$iv);
+        try {
+            $nonce = random_bytes(self::GCM_NONCE_BYTES);
+            $key = $this->getGcmKey();
+        } catch (\Throwable $e) {
+            $this->error = $e->getMessage();
+            return false;
+        }
 
-        } else {
+        $tag = '';
+        $ciphertext = openssl_encrypt(
+            $data,
+            self::GCM_CIPHER,
+            $key,
+            OPENSSL_RAW_DATA,
+            $nonce,
+            $tag,
+            '',
+            self::GCM_TAG_BYTES
+        );
 
-            $xKEY2                = base64_decode($this->config['KEY2']);
-            $first_encrypted      = substr($xEncryptedData,$iv_length+64);
-            $second_encrypted     = substr($xEncryptedData,$iv_length,64);
-            
-            if(0){
-                echo "xKEY1: $xKEY1<br>";
-                echo "method: $method<br>";
-                echo "iv_length: $iv_length<br>";
-                echo "iv: $iv<br>";
-                echo "iv(strlen): " . strlen($iv) . "<br>";
-                echo "OPENSSL_RAW_DATA: " . OPENSSL_RAW_DATA . "<br>";
-                echo "xKEY2: " . $xKEY2 . "<br>";
-                echo "first_encrypted: " . $first_encrypted . "<br>";
-                echo "second_encrypted: " . $second_encrypted . "<br>";
+        if ($ciphertext === false || strlen($tag) !== self::GCM_TAG_BYTES) {
+            $this->error = 'AES-GCM encryption failed.';
+            return false;
+        }
+
+        $this->error = null;
+        return self::GCM_PREFIX . base64_encode($nonce . $tag . $ciphertext);
+    }
+
+    /**
+     * Decrypt only the authenticated CE2 AES-256-GCM format.
+     *
+     * @return string|false
+     */
+    public function decryptData($input)
+    {
+        if (!is_string($input) || strncmp($input, self::GCM_PREFIX, strlen(self::GCM_PREFIX)) !== 0) {
+            $this->error = 'Unsupported encrypted data format.';
+            return false;
+        }
+
+        $encoded = substr($input, strlen(self::GCM_PREFIX));
+        $raw = base64_decode($encoded, true);
+        if ($raw === false || strlen($raw) < self::GCM_NONCE_BYTES + self::GCM_TAG_BYTES) {
+            $this->error = 'Invalid AES-GCM message encoding or length.';
+            return false;
+        }
+
+        $nonce = substr($raw, 0, self::GCM_NONCE_BYTES);
+        $tag = substr($raw, self::GCM_NONCE_BYTES, self::GCM_TAG_BYTES);
+        $ciphertext = substr($raw, self::GCM_NONCE_BYTES + self::GCM_TAG_BYTES);
+
+        try {
+            $key = $this->getGcmKey();
+        } catch (\Throwable $e) {
+            $this->error = $e->getMessage();
+            return false;
+        }
+
+        $plaintext = openssl_decrypt(
+            $ciphertext,
+            self::GCM_CIPHER,
+            $key,
+            OPENSSL_RAW_DATA,
+            $nonce,
+            $tag
+        );
+
+        if ($plaintext === false) {
+            $this->error = 'AES-GCM authentication failed or decryption was unsuccessful.';
+            return false;
+        }
+
+        $this->error = null;
+        return $plaintext;
+    }
+
+    /**
+     * URL-encode the encrypted representation for use in a URL or cookie value.
+     */
+    public function EncryptDataUrl($xString)
+    {
+        $encrypted = $this->encryptData($xString);
+        return ($encrypted === false) ? false : rawurlencode($encrypted);
+    }
+
+    /**
+     * Decode a URL-encoded encrypted value and decrypt it.
+     */
+    public function DecryptDataUrl($xString)
+    {
+        if (!is_string($xString) || $xString === '') {
+            $this->error = 'URL encrypted input must be a non-empty string.';
+            return false;
+        }
+
+        return $this->decryptData(rawurldecode($xString));
+    }
+
+    public function strToHex($string)
+    {
+        return is_string($string) ? strtoupper(bin2hex($string)) : false;
+    }
+
+    public function hexToStr($hex)
+    {
+        if (!is_string($hex) || (strlen($hex) % 2) !== 0 || !ctype_xdigit($hex)) {
+            return false;
+        }
+
+        $result = hex2bin($hex);
+        return ($result === false) ? false : $result;
+    }
+
+    /**
+     * Parse delimited name/value pairs. Pairs without a separator are skipped.
+     * For arbitrary or nested values, use JSON instead.
+     */
+    public function strToNameValueArray($inputString, $split1 = ',', $split2 = '=')
+    {
+        if (!is_string($inputString) || $inputString === '') {
+            return [];
+        }
+        if (!is_string($split1) || $split1 === '') {
+            $split1 = ',';
+        }
+        if (!is_string($split2) || $split2 === '') {
+            $split2 = '=';
+        }
+
+        $result = [];
+        foreach (explode($split1, $inputString) as $pair) {
+            $parts = explode($split2, $pair, 2);
+            if (count($parts) !== 2) {
+                continue;
             }
-            
-            $data                 = openssl_decrypt($first_encrypted,$method,$xKEY1,OPENSSL_RAW_DATA,$iv);            
-            $second_encrypted_new = hash_hmac('sha3-512', $first_encrypted, $xKEY2, TRUE);
 
-            if (hash_equals($second_encrypted,$second_encrypted_new)) {
-                return $data;
-            }
-        }     
-        
-        return false;
-    }
+            $name = trim($parts[0]);
+            $value = trim($parts[1]);
 
-    // ------------------------------------------------------------------
-	// ------------------------------------------------------------------
-	public function EncryptDataUrl($xString) {
-        if (is_null($xString) || (strcmp($xString,"")==0) ) return false;
-		return urlencode($this->encryptData($xString));
-	}
-
-    // ---------------------------------------------------------------------
-    // for each character in a string, convert to it's hex value
-    // QUESTION:   will this work for foreign languages?
-    // ---------------------------------------------------------------------
-    public function strToHex($string){
-        $hex = '';
-        for ($i=0; $i<strlen($string); $i++){
-            $ord     = ord($string[$i]);
-            $hexCode = dechex($ord);
-            $hex    .= substr('0'.$hexCode, -2);
-        }
-        return strToUpper($hex);
-    }
-    
-    // ---------------------------------------------------------------------
-    // for each pair of hex characters, convert them to a character
-    // QUESTION:   will this work for foreign languages?
-    // ---------------------------------------------------------------------
-    public function hexToStr($hex){
-        $string='';
-        for ($i=0; $i < strlen($hex)-1; $i+=2){
-            $string .= chr(hexdec($hex[$i].$hex[$i+1]));
-        }
-        return $string;
-    }
-    
-    // ---------------------------------------------------------------------
-    // Parse a comma-seperated name/value pair string into an array
-    // ISSUE:  string cannot have split1 or split2 characters in them or this function will fail
-    // TODO:   need to test how this reacts for arrays and possibly encode split characters when originally building string
-	// ---------------------------------------------------------------------
-	function strToNameValueArray($inputString, $split1, $split2) {
-        $result = array();
-
-        if (is_null($inputString) || (strcmp($inputString, "")  ==0) ) return array();
-		if (is_null($split1)      || (strcmp($split1,      "")  ==0) ) $split1 = ",";
-        if (is_null($split2)      || (strcmp($split2,      "")  ==0) ) $split2 = "=";
-        
-        // Split the input string into name/value pairs
-        $pairs = explode($split1, $inputString);
-
-        foreach ($pairs as $pair) {
-
-            if (is_null($pair) || (strcmp($pair,"")==0) ) continue;
-
-            // Split pair into name and value
-            list($name, $value) = explode($split2, $pair, 2);
-
-            // Trim leading or trailing whitespaces
-            $name  = trim($name);
-            $value = trim($value);
-
-            // Check if name already exists in result array
-            if (isset($result[$name])) {
-                // If not, convert existing value to an array if it's not already
+            if (array_key_exists($name, $result)) {
                 if (!is_array($result[$name])) {
-                    $result[$name] = array($result[$name]);
+                    $result[$name] = [$result[$name]];
                 }
-                // Add new value to array
                 $result[$name][] = $value;
             } else {
-                // If name doesn't exist, simply set the value
                 $result[$name] = $value;
             }
         }
@@ -290,108 +295,82 @@ class clsEncryption {
         return $result;
     }
 
-    // ---------------------------------------------------------------------
-    // ERROR:        Does not work since openssl.cnf has not been tested/integrated
-	// TEST ONLY:    RSA public/private key generation
-    // ERROR:        Does not work unless PHP is configured with additional openssl cnf
-    // See:          https://www.php.net/manual/en/openssl.installation.php
-    // See:          https://medium.com/@viniciusamparo/a-simple-guide-to-client-side-encryption-and-decryption-using-javascript-jsencrypt-and-php-20c2f179b6e5
-    // ---------------------------------------------------------------------
-	public function generateRSAKeys($aOptions) {
-        
-        // Define an array with the configuration settings for the keys to be generated.
-        $config = array(
-            "config" => "C:/xampp/php/extras/openssl/openssl.cnf",
-            "digest_alg"       => "sha512",               // hash function to use
-            "private_key_bits" => 2048,                   // size of private key
-            "private_key_type" => OPENSSL_KEYTYPE_RSA,    // type of private key (OPENSSL_KEYTYPE_RSA == RSA key).
-        );
+    /**
+     * Self-tests for the current AES-256-GCM implementation only.
+     * Returns results without printing output.
+     */
+    public function ExecuteTests(): array
+    {
+        $results = [];
+        $sample = "Cookie test: spaces, punctuation !? and UTF-8: café";
+        $binarySample = "\x00\x01binary\xffdata";
 
-        // Generate private and public key pair
-        // openssl_pkey_new() returns resource that holds the key pair
-        $res = openssl_pkey_new($config);
-        if (!$res) {
-            echo "<li>ERROR, openssl_pkey_new() failed</li>";
-            $this->dump($res);
-            return false;
-        }
+        $run = function (string $name, callable $test) use (&$results): void {
+            try {
+                $passed = (bool) $test();
+                $results[$name] = [
+                    'passed' => $passed,
+                    'detail' => $passed ? 'PASS' : 'FAIL'
+                ];
+            } catch (\Throwable $e) {
+                $results[$name] = [
+                    'passed' => false,
+                    'detail' => 'ERROR: ' . $e->getMessage()
+                ];
+            }
+        };
 
-        // Extract private key
-        // openssl_pkey_export() extracts private key as a string
-        $xRet = openssl_pkey_export($res, $privKey);
+        $run('AES-256-GCM string round trip', function () use ($sample) {
+            $encrypted = $this->encryptData($sample);
+            return is_string($encrypted)
+                && strpos($encrypted, self::GCM_PREFIX) === 0
+                && $this->decryptData($encrypted) === $sample;
+        });
 
-        // Extract public key
-        // openssl_pkey_get_details() returns an array with key details, including the public key.
-        $pubKey = openssl_pkey_get_details($res);
-        $pubKey = $pubKey["key"];
+        $run('AES-256-GCM empty string', function () {
+            $encrypted = $this->encryptData('');
+            return is_string($encrypted) && $this->decryptData($encrypted) === '';
+        });
 
-        // Save private key as 'private_key.pem'
-        file_put_contents('.QWprivatekey.pem', $privKey);
+        $run('AES-256-GCM binary data', function () use ($binarySample) {
+            $encrypted = $this->encryptData($binarySample);
+            return is_string($encrypted) && $this->decryptData($encrypted) === $binarySample;
+        });
 
-        // Save public key as 'public_key.pem'
-        file_put_contents('.QWpublickey.pem', $pubKey);
+        $run('AES-256-GCM tamper detection', function () use ($sample) {
+            $encrypted = $this->encryptData($sample);
+            if (!is_string($encrypted)) {
+                return false;
+            }
 
-        echo "<h1>Completed Generating QW RSA Keys</h1>";
+            $payload = substr($encrypted, strlen(self::GCM_PREFIX));
+            $raw = base64_decode($payload, true);
+            if ($raw === false || $raw === '') {
+                return false;
+            }
+
+            $last = strlen($raw) - 1;
+            $raw[$last] = chr(ord($raw[$last]) ^ 1);
+            $tampered = self::GCM_PREFIX . base64_encode($raw);
+            return $this->decryptData($tampered) === false;
+        });
+
+        $run('AES-256-GCM wrong-key rejection', function () use ($sample) {
+            $encrypted = $this->encryptData($sample);
+            if (!is_string($encrypted)) {
+                return false;
+            }
+
+            $other = new self(['KEY1' => base64_encode(random_bytes(32))]);
+            return $other->decryptData($encrypted) === false;
+        });
+
+        $run('URL-encoded AES-GCM round trip', function () use ($sample) {
+            $encrypted = $this->EncryptDataUrl($sample);
+            return is_string($encrypted) && $this->DecryptDataUrl($encrypted) === $sample;
+        });
+
+        return $results;
     }
-
-    // ---------------------------------------------------------------------
-	// ---------------------------------------------------------------------
-	function ExecuteTests() {
-        $this->MyDebug = true;
-
-        echo "<h4>Test:  Default Encryption (default class key method)</h4>";
-        $dataToEncrypt = "12345";
-        echo "Data: " . $dataToEncrypt;
-        $xData = $this->encryptData($dataToEncrypt);
-        echo "<br>Encrypted Data: " . $xData;
-        $xData = $this->decryptData($xData);
-        echo "<br>Data: " . $xData;
-
-        echo "<h4>Test:  URL Encryption (default class key method)</h4>";
-        $xData = $this->EncryptDataUrl($dataToEncrypt);
-        echo "URL Encrypted Data: " . $xData;
-        $xData = urldecode($xData);
-        echo "<br>URLDECODE() Data: " . $xData;
-        $xData = $this->decryptData($xData);
-        echo "<br>Data: " . $xData;
-
-        // Test 2 KEY encryption
-        echo "<h4>Test:  2 Key Encryption (keys in Example.env)</h4>";
-        $aENC = parse_ini_file("Example.env");
-        $this->setKeys($aENC['KEY1'],$aENC['KEY2']);
-        $xData = $this->encryptData($dataToEncrypt);
-        echo "Data: " . $dataToEncrypt;
-        echo "<br>Encrypted Data: " . $xData;
-        $xData = $this->decryptData($xData);
-        echo "<br>DecryptedData: " . $xData;
-
-        // Test 1 KEY encryption
-        echo "<h4>Test:  1 Key Encryption (keys in Example.env)</h4>";
-        $aENC = parse_ini_file("Example.env");
-        $this->setKeys($aENC['KEY1']);
-        $xData = $this->encryptData($dataToEncrypt);
-        echo "Data: " . $dataToEncrypt;
-        echo "<br>Encrypted Data: " . $xData;
-        $xData = $this->decryptData($xData);
-        echo "<br>DecryptedData: " . $xData;
-
-        echo "<h4>Test:  strToNameValueArray (default class key method)</h4>";
-        $inputString = "name1=value1,name2=value2,name1=value3,name3=value4";
-        echo "Input String: " . $inputString;
-        $resultArray = $this->strToNameValueArray($inputString, ",", "=");
-        $this->dump($resultArray);
-
-        // TEST ONLY:   needs to be worked on later...
-        // Requirement: Need to have openssl.cnf file created
-        // See:  https://www.php.net/manual/en/function.openssl-pkey-new.php
-        // Test:   Generate private and public keys for this application
-        //echo "<h4>Generating PRIVATE and PUBLIC keys</h4>";
-        //$this-> generateRSAKeys(null);
-    }
-
 }
-
 ?>
-
-
-
