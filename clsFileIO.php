@@ -530,7 +530,8 @@ switch (strtoupper($config['Options']['FileIO_Action'])) {
 			echo "<br><br><div class=info>The folder was successfully created</div>";
 		}
 		echo "<br>&nbsp;&nbsp;";
-		$objQW->ReturnToQwikiButton(null);
+		$aOptions['Timeout'] = 3000;
+		$objQW->ReturnToQwikiButton($aOptions);
 		exit;
 		break;
 

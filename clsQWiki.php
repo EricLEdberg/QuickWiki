@@ -149,10 +149,22 @@ class QuickWiki {
         $xURL = $this->config['QWSERVERURL'] . "?" . $xOptions;
         
         echo <<<EOHERE
-        <div class="button" onclick="GoToURL('$xURL','_self'); return false;">
+        <div id="ReturnToQwikiButton" class="button" onclick="GoToURL('$xURL','_self'); return false;">
         <button>Return To Qwiki</button>
         </div>
         EOHERE;
+
+        // Automatically select button after xTO seconds
+        $xTO = $aOptions['Timeout'] ?? null;
+        if ($xTO) {
+            echo <<<EOHERE
+            <script>
+                setTimeout(function() {
+                    document.getElementById('ReturnToQwikiButton').click();
+                }, $xTO);
+            </script>
+            EOHERE;
+        }
     }
     
     // -----------------------------------------------------------------------------
