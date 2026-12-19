@@ -141,6 +141,10 @@ class QuickWiki {
      }
     
     // -----------------------------------------------------------------------------
+    // e.g.:  $this->ReturnToQwikiButton(['Timeout' => 3]);
+    // TODO:  Add option to specify button ID so multiple buttons can be used on the same page.  Currently only 1 button is supported.
+    // TODO:  Add option to specify button text
+    // TODO:  Add option to specify target window (_self, _blank, etc)
     // -----------------------------------------------------------------------------
     public function ReturnToQwikiButton($aOptions) {
         $xOptions = "folder=" . $this->config['folder'] . "&realPath=" . $this->config['realPath'] . "&folderSep=" . $this->config['folderSep'];
@@ -154,7 +158,8 @@ class QuickWiki {
         </div>
         EOHERE;
 
-        // Automatically select button after xTO seconds
+        // Automatically select button after xTO milli-seconds
+        $aOptions = $aOptions ?? [];                                // suggested
         $xTO = $aOptions['Timeout'] ?? null;
         if ($xTO) {
             echo <<<EOHERE
